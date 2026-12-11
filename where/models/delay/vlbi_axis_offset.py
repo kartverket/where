@@ -62,7 +62,7 @@ def axis_offset_station(dset):
 
     if refraction_corr:
         # Refraction of the viewing angle towards the source due to the atmosphere
-        # Appromimate model from "Modest Handbook" Eq 2.173
+        # Approximate model from "Modest Handbook 1991" Eq 2.173
         de = 0.000313 / np.tan(dset.site_pos.elevation)
         de[de > np.pi/2] *= -1
     else:
