@@ -33,6 +33,7 @@ from midgard.math.unit import Unit
 from where import apriori
 from where.ext import iers_2010 as iers
 from where.ext import gpt2w as ext_gpt2w
+from where.ext import gpt3 as ext_gpt3
 from where.lib import config
 from where.lib import log
 
@@ -40,17 +41,20 @@ from where.lib import log
 MODEL = __name__.split(".")[-1]
 
 # Available troposphere models
-MAPPING_FUNCTIONS = ["gmf", "gpt2", "gpt2w", "vmf1_gridded", "vmf1_station"]
-METEOROLOGICAL_MODELS = ["vmf1_gridded", "vmf1_station", "gpt", "gpt2", "gpt2w", "site_pressure", "default"]
+MAPPING_FUNCTIONS = ["gmf", "gpt2", "gpt2w", "gpt3", "vmf1_gridded", "vmf1_station"]
+METEOROLOGICAL_MODELS = ["vmf1_gridded", "vmf1_station", "gpt", "gpt2", "gpt2w", "gp3", "site_pressure", "default"]
 ZENITH_WET_DELAY_MODELS = ["none", "askne", "davis", "saastamoinen", "vmf1_gridded", "vmf1_station"]
 ZENITH_HYDROSTATIC_DELAY_MODELS = ["saastamoinen", "vmf1_gridded", "vmf1_station"]
-GRADIENT_MODELS = ["none", "apg"]
+GRADIENT_MODELS = ["none", "apg", "vlbi_dao"]
 
 # Cache for GPT2 model
 _GPT2 = dict()
 
 # Cache for GPT2W model
 _GPT2W = dict()
+
+# Cache for GPT3 model
+_GPT3 = dict()
 
 
 @plugins.register
@@ -120,8 +124,8 @@ def troposphere(dset):
                                                               time, obs_pressure, obs_temp, 
                                                               obs_e, obs_tm, obs_lambd)
     #import IPython; IPython.embed()
-    mh, mw = mapping_function(latitude, longitude, height, time, zenith_distance)
-    mg, gn, ge = gradient_model(latitude, longitude, azimuth, elevation)
+    mh, mw = mapping_function(stations, latitude, longitude, height, time, zenith_distance)
+    mg, gn, ge = gradient_model(stations, latitude, longitude, azimuth, elevation)
     zhd = zenith_hydrostatic_delay(stations, latitude, longitude, height, time, pressure)
     zwd = zenith_wet_delay(stations, latitude, longitude, height, time, temperature, e, tm, lambd)
 
@@ -224,6 +228,9 @@ def meteorological_data(stations, latitude, longitude, height, time,
             model_tm, model_lambd = None, None, 
         elif model == "gpt2w":
             model_pressure, model_temp, _, model_tm, model_e, model_lambd, _ = gpt2w_meteo(latitude, longitude, height, time)
+        elif model == "gpt3_1" or model == "gpt3_5":
+            grid = model[-1]
+            model_pressure, model_temp, _, model_tm, model_e, model_lambd, _ = gpt3_meteo(stations, latitude, longitude, height, time, grid)
         elif model == "site_pressure":
             model_pressure = obs_pressure
             model_temp, model_e, model_tm, model_lambd = None, None, None, None
@@ -262,7 +269,7 @@ def meteorological_data(stations, latitude, longitude, height, time,
     return pressure, temperature, e, tm, lambd
 
 
-def gradient_model(latitude, longitude, azimuth, elevation):
+def gradient_model(stations, latitude, longitude, azimuth, elevation):
     """Calculates asymmetric delay based on gradient model given in configuration file
 
     Args:
@@ -296,6 +303,9 @@ def gradient_model(latitude, longitude, azimuth, elevation):
             model_ge = np.zeros(num_obs)
         elif model == "apg":
             model_gn, model_ge = apg_gradient_model(latitude, longitude, azimuth, elevation)
+        elif model == "vlbi_dao":
+            # Note that this model is only defined for (some) VLBI stations
+            model_gn, model_ge = vlbi_dao_gradient_model(stations)
         else:
             log.fatal(f"Unknown troposphere gradient model {model}. Available models are {', '.join(GRADIENT_MODELS)}")
     
@@ -306,10 +316,11 @@ def gradient_model(latitude, longitude, azimuth, elevation):
     return mg, gn, ge
 
 
-def mapping_function(latitude, longitude, height, time, zenith_distance):
+def mapping_function(stations, latitude, longitude, height, time, zenith_distance):
     """Calculates hydrostatic and wet mapping functions based on configuration file definition
 
     Args:
+        stations (numpy.ndarray):        Station name for each observation
         latitude (numpy.ndarray):        Geodetic latitude for each observation in [rad]
         longitude (numpy.ndarray):       Geodetic longitude for each observation in [rad]
         height (numpy.ndarray):          Orthometric height for each observation in [m]
@@ -345,11 +356,14 @@ def mapping_function(latitude, longitude, height, time, zenith_distance):
             model_mh, model_mw = gpt2_mapping_function(latitude, longitude, height, time, zenith_distance)
         elif model == "gpt2w":
             model_mh, model_mw = gpt2w_mapping_function(latitude, longitude, height, time, zenith_distance)
+        elif model == "gpt3_1" or model == "gpt3_5":
+            grid = model[-1]
+            model_mh, model_mw = gpt3_mapping_function(stations, latitude, longitude, height, time, zenith_distance, grid)
         elif model == "vmf1_gridded":
             model_mh, model_mw = vmf1_gridded_mapping_function(latitude, longitude, height, time, zenith_distance)
         elif model == "vmf1_station":
-            model_mh, model_mw = vmf1_station_mapping_function(latitude, longitude, height, time, zenith_distance)
-    
+            model_mh, model_mw = vmf1_station_mapping_function(latitude, stations, time, zenith_distance)
+
         else:
             log.fatal(
                 f"Unknown troposphere mapping function {model}. "
@@ -490,6 +504,34 @@ def apg_gradient_model(latitude, longitude, azimuth, elevation):
     for obs in range(num_obs):
         # Get horizontal gradients G_N and G_E
         _, gn[obs], ge[obs] = iers.apg(latitude[obs], longitude[obs], azimuth[obs], elevation[obs])
+
+    return gn * Unit.mm2m, ge * Unit.mm2m
+
+def vlbi_dao_gradient_model(stations):
+    """Gets precomputed gradients for VLBI stations
+
+    Args:
+        stations :    List of station names (length: num_obs)
+
+    Returns:
+        tuple of Numpy Arrays: Includes the following elements, each with entries for each observation
+
+    ============  ===========  =====================================================================================
+     Element       Unit         Description
+    ============  ===========  =====================================================================================
+     gn            m            Horizontal delay gradient in the North direction
+     ge            m            Horizontal delay gradient in the East direction
+    ============  ===========  =====================================================================================
+    """
+    grad = apriori.get("vlbi_troposphere_gradients_dao")
+
+    gn = np.full(len(stations), fill_value=np.nan)
+    ge = np.full(len(stations), fill_value=np.nan)
+    for station in np.unique(stations):
+        sta_idx = np.where(station == stations)
+        if station in grad:
+            gn[sta_idx] = grad[station]["gn"]
+            ge[sta_idx] = grad[station]["ge"]
 
     return gn * Unit.mm2m, ge * Unit.mm2m
 
@@ -959,6 +1001,274 @@ def gpt2w_wrapper(mjd, latitude, longitude, hell):
     return output
 
 
+def gpt3_meteo(stations, latitude, longitude, height, time, grid):
+    """Calculates meteorological data based on GPT3 model
+
+    The GPT3 model is described in Landskron et al. 2018 
+
+    Args:
+        stations (numpy.ndarray):        Station name for each observation
+        latitude (numpy.ndarray):        Geodetic latitude for each observation in [rad]
+        longitude (numpy.ndarray):       Geodetic longitude for each observation in [rad]
+        height (numpy.ndarray):          Orthometric height for each observation in [m]
+        time (Time):                     Epoch of each observation
+        grid (str):                      Either "1" or "5" depending on wanted grid size
+
+    Returns:
+        tuple of Numpy Arrays: Includes the following elements, each with entries for each observation
+
+    ============  ===========  =======================================================
+     Element       Unit         Description
+    ============  ===========  =======================================================
+     pressure      hPa          Pressure value
+     temperature   Celsius      Temperature values
+     dt            degree/km    Temperature lapse rate
+     tm            K            Mean temperature of the water vapor
+     e             hPa          Water vapor pressure
+     la                         Water vapor decrease factor
+     geoid_undu    m            Geoid undulation (based on 9x9 EGM model)
+    ============  ===========  =======================================================
+    """
+    num_obs = len(time)
+    press = np.empty(num_obs)
+    temp = np.empty(num_obs)
+    dt = np.empty(num_obs)
+    tm = np.empty(num_obs)
+    e = np.empty(num_obs)
+    ah = np.empty(num_obs)
+    aw = np.empty(num_obs)
+    la = np.empty(num_obs)
+    undu = np.empty(num_obs)
+
+    mjd = time.utc.mjd
+
+    # Determine GPT3 values for each observation by interpolating between two unique
+    # daily solutions
+    for obs in range(num_obs):
+        (press[obs], temp[obs], dt[obs], tm[obs], e[obs], ah[obs], aw[obs], la[obs], undu[obs], _, _, _, _) = gpt3_wrapper(
+            stations[obs], mjd[obs], [latitude[obs]], [longitude[obs]], [height[obs]], grid
+        )
+
+    return press, temp, dt, tm, e, la, undu
+
+def gpt3_mapping_function(stations, latitude, longitude, height, time, zenith_distance, grid):
+    """Calculates meteorological data and mapping function coefficients based on GPT3 model
+
+    The GPT3 model is described in Landskron et al. 2018 
+
+    Args:
+        station name (np.dnarray):       Text with station name
+        latitude (numpy.ndarray):        Geodetic latitude for each observation in [rad]
+        longitude (numpy.ndarray):       Geodetic longitude for each observation in [rad]
+        height (numpy.ndarray):          Orthometric height for each observation in [m]
+        time (Time):                     Epoch of each observation
+        zenith_distance (numpy.ndarray): Zenith distance for each observation in [rad]
+        grid (str):                      Either "1" or "5" depending on wanted grid size
+
+    Returns:
+        tuple of Numpy Arrays: Includes the following elements, each with entries for each observation
+
+    ============  ===========  =======================================================
+     Element       Unit         Description
+    ============  ===========  =======================================================
+     pressure      hPa          Pressure value
+     temperature   Celsius      Temperature values
+     dt            degree/km    Temperature lapse rate
+     tm            K            Mean temperature of the water vapor
+     e             hPa          Water vapor pressure
+     mh                         Hydrostatic mapping function coefficient ah
+     mw                         Wet mapping function coefficient aw
+     la                         Water vapor decrease factor
+     geoid_undu    m            Geoid undulation (based on 9x9 EGM model)
+    ============  ===========  =======================================================
+    """
+    num_obs = len(time)
+    ah = np.empty(num_obs)
+    aw = np.empty(num_obs)
+    mh = np.empty(num_obs)
+    mw = np.empty(num_obs)
+
+    mjd = time.utc.mjd
+
+    # Determine GPT3 values for each observation by interpolating between two unique
+    # daily solutions
+    for obs in range(num_obs):
+        _, _, _, _, _, ah[obs], aw[obs], _, _, _, _, _, _ = gpt3_wrapper(
+            stations[obs], mjd[obs], [latitude[obs]], [longitude[obs]], [height[obs]], grid)
+
+        # Determine mapping function values based on coefficients 'ah' and 'aw'
+        mh[obs], mw[obs] = ext_gpt3.vmf3_ht(ah[obs], aw[obs], mjd[obs], latitude[obs], longitude[obs], height[obs], zenith_distance[obs])
+
+    return mh, mw
+
+def gpt3_wrapper(station, mjd, latitude, longitude, hell, grid):
+    """Calculates meteorological data and mapping function coefficients based on GPT3 model
+
+    The functions calls the GPT3 library routine ``gpt3_*.f90``. The Fortran routine ``gpt3_*.f90`` reads the grid file
+    ``gpt3_*.grd``, which should be available in the same folder, where the Fortran programs runs. Therefore we
+    change the current directory to the GPT3 source directory, so that the routine can read the grid file.
+
+    Due to performance reasons the GPT3 values are not determined for each observation. The call of the Fortran
+    routine ``gpt3_*.f90`` takes time, because the grid file has to be read for each
+    observation. Instead the GPT3 values are calculated only once for each unique day (modified Julian date rounded to
+    integer) and saved in the cache _GPT3. The final GPT3 values are computed by a linear interpolation of the daily
+    determined GPT3 values. The difference between the use of the routine ``gpt3_*.f`` for each observation and the
+    linear interpolation between daily solution is on the submillimeter level and can therefore be neglected.
+
+    Args:
+        station (str):        Station name
+        mjd (numpy.float64):  Modified Julian date.
+        latitude (list):      Array with latitude for each station in [rad].
+        longitude (list):     Array with longitude for each station in [rad].
+        hell (list):          Array with height for each station in [m].
+        grid (str):           Either "1" or "5" depending on wanted grid size
+
+    Returns:
+        numpy.ndarray:  Array with following entries:
+
+    =======  ===========  =======================================================
+     Index    Unit         Description
+    =======  ===========  =======================================================
+     [0]      hPa          Pressure value
+     [1]      Celsius      Temperature values
+     [2]      degree/km    Temperature lapse rate
+     [3]      K            Mean temperature of the water vapor
+     [4]      hPa          Water vapor pressure
+     [5]                   Hydrostatic mapping function coefficient ah
+     [6]                   Wet mapping function coefficient aw
+     [7]                   Water vapor decrease factor
+     [8]      m            Geoid undulation (based on 9x9 EGM model)
+    =======  ===========  =======================================================
+    """
+    it = 0  # Use of time variations (annual and semiannual terms)
+
+    if not (len(latitude) == len(longitude) == len(hell)):
+        log.fatal("Length of latitude, longitute and ellipsoidal height array is not equal.")
+
+    # Change directory so that gpt3_.f90 can read the gpt3_1.grd-file in the GPT3 source directory
+    current_dir = os.getcwd()
+    os.chdir(config.files.path(ext_gpt3.__name__))
+
+    # Loop over all unique dates (rounded to integer value)
+    for date in _rounded_dates(mjd):
+        # Check if date is already included in cache
+        key = (date, station)
+        if key not in _GPT3:
+            if grid == "1":
+                _GPT3[key] = np.array(ext_gpt3.gpt3_1(date, latitude, longitude, hell, it)).reshape(-1)
+            elif grid == "5":
+                _GPT3[key] = np.array(ext_gpt3.gpt3_5(date, latitude, longitude, hell, it)).reshape(-1)
+    os.chdir(current_dir)
+
+    # Linear interpolation between two daily GPT3 solutions
+    mjd_int, mjd_frac = divmod(mjd, 1)
+    key_1 = (mjd_int, station)
+    key_2 = (mjd_int + 1, station)
+    output = _GPT3[key_1] + mjd_frac * (_GPT3[key_2] - _GPT3[key_1])
+
+    return output
+
+def gpt3_wrapper_slow(station, mjd, latitude, longitude, hell, grid):
+    """Calculates meteorological data and mapping function coefficients based on GPT3 model
+
+    Same as gpt3_wrapper but no interpolation is involved. Repeating epoch and station combination 
+    is picked from cache.
+
+    Not in use. Just for testing.
+
+    Args:
+        station (str):        Station name
+        mjd (numpy.float64):  Modified Julian date.
+        latitude (list):      Array with latitude for each station in [rad].
+        longitude (list):     Array with longitude for each station in [rad].
+        hell (list):          Array with height for each station in [m].
+        grid (str):           Either "1" or "5" depending on wanted grid size
+
+    Returns:
+        numpy.ndarray:  Array with following entries:
+
+    =======  ===========  =======================================================
+     Index    Unit         Description
+    =======  ===========  =======================================================
+     [0]      hPa          Pressure value
+     [1]      Celsius      Temperature values
+     [2]      degree/km    Temperature lapse rate
+     [3]      K            Mean temperature of the water vapor
+     [4]      hPa          Water vapor pressure
+     [5]                   Hydrostatic mapping function coefficient ah
+     [6]                   Wet mapping function coefficient aw
+     [7]                   Water vapor decrease factor
+     [8]      m            Geoid undulation (based on 9x9 EGM model)
+    =======  ===========  =======================================================
+    """
+    it = 0  # Use of time variations (annual and semiannual terms)
+
+    if not (len(latitude) == len(longitude) == len(hell)):
+        log.fatal("Length of latitude, longitute and ellipsoidal height array is not equal.")
+
+    # Change directory so that gpt3_.f90 can read the gpt3_1.grd-file in the GPT3 source directory
+    current_dir = os.getcwd()
+    os.chdir(config.files.path(ext_gpt3.__name__))
+
+    # Check if date is already included in cache
+    key = (mjd, station)
+    if key not in _GPT3:
+        if grid == "1":
+            _GPT3[key] = np.array(ext_gpt3.gpt3_1(mjd, latitude, longitude, hell, it)).reshape(-1)
+        elif grid == "5":
+            _GPT3[key] = np.array(ext_gpt3.gpt3_5(mjd, latitude, longitude, hell, it)).reshape(-1)
+    os.chdir(current_dir)
+    return _GPT3[key]
+
+def gpt3_wrapper_super_slow(station, mjd, latitude, longitude, hell, grid):
+    """Calculates meteorological data and mapping function coefficients based on GPT3 model
+
+    Same as gpt3_wrapper but no caching or interpolation is involved and all epochs are computed explicitly.
+
+    Not in use. Just for testing.
+
+    Args:
+        station (str):        Station name
+        mjd (numpy.float64):  Modified Julian date.
+        latitude (list):      Array with latitude for each station in [rad].
+        longitude (list):     Array with longitude for each station in [rad].
+        hell (list):          Array with height for each station in [m].
+        grid (str):           Either "1" or "5" depending on wanted grid size
+
+    Returns:
+        numpy.ndarray:  Array with following entries:
+
+    =======  ===========  =======================================================
+     Index    Unit         Description
+    =======  ===========  =======================================================
+     [0]      hPa          Pressure value
+     [1]      Celsius      Temperature values
+     [2]      degree/km    Temperature lapse rate
+     [3]      K            Mean temperature of the water vapor
+     [4]      hPa          Water vapor pressure
+     [5]                   Hydrostatic mapping function coefficient ah
+     [6]                   Wet mapping function coefficient aw
+     [7]                   Water vapor decrease factor
+     [8]      m            Geoid undulation (based on 9x9 EGM model)
+    =======  ===========  =======================================================
+    """
+    it = 0  # Use of time variations (annual and semiannual terms)
+
+    if not (len(latitude) == len(longitude) == len(hell)):
+        log.fatal("Length of latitude, longitute and ellipsoidal height array is not equal.")
+
+    # Change directory so that gpt3_.f90 can read the gpt3_1.grd-file in the GPT3 source directory
+    current_dir = os.getcwd()
+    os.chdir(config.files.path(ext_gpt3.__name__))
+
+    # Check if date is already included in cache
+    if grid == "1":
+        output = np.array(ext_gpt3.gpt3_1(mjd, latitude, longitude, hell, it)).reshape(-1)
+    elif grid == "5":
+        output = np.array(ext_gpt3.gpt3_5(mjd, latitude, longitude, hell, it)).reshape(-1)
+    os.chdir(current_dir)
+    return output
+
 def pressure_zhd(zhd, latitude, height):
     """Calculates atmospheric pressure based on zenith hydrostatic troposphere delay
 
@@ -1192,7 +1502,7 @@ def vmf1_station_pressure(stations, time):
     
     vmf1 = apriori.get("vmf1_station", time=time)
     
-    if time.size == 1:
+    if not time.isarray:
         try:
             return float(vmf1[stations]["pressure"](time.mjd))
         except KeyError:

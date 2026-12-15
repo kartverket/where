@@ -68,13 +68,13 @@ def _write_to_dataset(parser, dset, rundate, session_code):
 
     # Source directions
     crf = apriori.get("crf", time=dset.time)
-    ra = np.array([crf[s].pos.right_ascension if s in crf else 0 for s in data["source"]])
-    dec = np.array([crf[s].pos.declination if s in crf else 0 for s in data["source"]])
+    ra = np.array([crf[s].pos.right_ascension if s in crf else np.nan for s in data["source"]])
+    dec = np.array([crf[s].pos.declination if s in crf else np.nan for s in data["source"]])
     dset.add_direction("src_dir", ra=ra, dec=dec, time=dset.time, write_level="operational")
     # Replace the characeter "." with the letters "dot" in source names because "." has a special meaning in where
     data["source"] = [s.replace(".", "dot") for s in iers_source_names]
 
-
+    #import IPython; IPython.embed()
     for field, values in data.items():
         values = np.array(values)
         if values.dtype.kind in {"U", "S"}:
@@ -127,7 +127,6 @@ def _write_to_dataset(parser, dset, rundate, session_code):
         ellipsoid=ellipsoid.get(config.tech.reference_ellipsoid.str.upper()),
         system="trs",
         time=dset.time,
-        # other=dset.src_dir,
         write_level="operational",
     )
 
@@ -139,7 +138,6 @@ def _write_to_dataset(parser, dset, rundate, session_code):
         ellipsoid=ellipsoid.get(config.tech.reference_ellipsoid.str.upper()),
         system="trs",
         time=dset.time,
-        # other=dset.src_dir,
         write_level="operational",
     )
 
@@ -203,10 +201,54 @@ def _write_to_dataset(parser, dset, rundate, session_code):
             dset.meta["station"].setdefault(sta_name, {})["height"] = height
             dset.meta["station"].setdefault(sta_name, {})["num_obs_read"] = dset.num(station=sta_name)
 
+
+    # Should be false for quasar observations and true for satelitte observations
+    satellites = data.get("meta",{}).get("satellites")
+    if satellites is not None:
+        # The name of the satellite in the orbit file is not the same as the name in the NGS testfiles
+        # Create a small translation table
+        ngs_to_sp3 = dict()
+        ngs_to_sp3["GEN-01"] = "L01"
+        ngs_to_sp3["LAGEOS-1"] = "L51"
+        ngs_to_sp3["SENTI-6A"] = "L40"
+
+        # This is the case for Near field test data from NGS-files
+        dset.add_bool("near_field_obs", np.char.find(dset.source, satellites) >= 0)
+        days_before = (rundate - dset.time.datetime.min().date()).days
+        days_after = (dset.time.datetime.max().date() - rundate).days
+        orbit = apriori.get("basic_orbit",
+                            file_key="vlbi_orbit_sp3",
+                            rundate=rundate,
+                            days_before=days_before,
+                            days_after=days_after)
+
+        for sat in satellites:
+            satname = ngs_to_sp3[sat]
+            pos = np.full((dset.num_obs, 3), np.nan)
+            vel = np.full((dset.num_obs, 3), np.nan)
+            sat_idx = dset.source == sat
+            pos[sat_idx, :] = orbit[satname]["pos"](dset.time[sat_idx])
+            vel[sat_idx, :] = orbit[satname]["vel"](dset.time[sat_idx])
+            dset.add_posvel("sat_pos", np.concatenate((pos,vel), axis=1), system="trs", time=dset.time)
+            dset.site_pos_1.other_2 = dset.sat_pos
+            dset.site_pos_2.other_2 = dset.sat_pos
+    else:
+        # Normal sessions do not have satellites yet
+        dset.add_bool("near_field_obs", np.zeros(dset.num_obs))
+
     # Final cleanup
     # If there are more than 300 sources in a NGS-file the source names are gibberish
-    bad_source_idx = ra == 0
+    bad_source_idx = ra == np.nan
+    bad_source_idx = bad_source_idx & ~dset.near_field_obs
     bad_sources = np.array(dset.source)[bad_source_idx]
     for s in np.unique(bad_sources):
         log.warn(f"Unknown source {s}. Observations with this source is discarded")
     dset.subset(np.logical_not(bad_source_idx))
+
+    # TEST
+    # Reduce dataset for quicker testing
+    #keep_idx = np.zeros(dset.num_obs, dtype=bool)
+    #keep_idx[4700:10000] = True
+    #keep_idx = (dset.filter(baseline="RAEGYEB/WETTZ13N") | dset.filter(baseline="RAEGYEB/WETTZ13N")) & dset.near_field_obs
+    #dset.subset(keep_idx)
+

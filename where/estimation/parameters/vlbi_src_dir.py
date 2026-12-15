@@ -47,9 +47,18 @@ def src_dir(dset):
     Returns:
         Tuple: Array of partial derivatives, list of their names, and their unit
     """
+    # Only far field observations is used to estimate this parameter
+    idx = ~dset.near_field_obs
+    sources = np.unique(dset.source[idx])
+
     column_names = ["ra", "dec"]
-    sources = np.asarray(dset.unique("source"))
-    icrf = apriori.get("crf", time=dset.time)
+    partials = np.zeros((dset.num_obs, len(sources) * 2))
+    partials_unit = "meter"
+
+    if np.sum(idx) == 0:
+        return partials, column_names, partials_unit
+
+    icrf = apriori.get("crf", time=dset.time[idx])
 
     # Remove sources that should be fixed
     fix_idx = np.zeros(len(sources))
@@ -66,16 +75,15 @@ def src_dir(dset):
     sources = sources[np.logical_not(fix_idx)]
 
     # Calculate partials
-    partials = np.zeros((dset.num_obs, len(sources) * 2))
+
     baseline = (dset.site_pos_2.gcrs.pos - dset.site_pos_1.gcrs.pos).mat
     dK_dra = dset.src_dir.dsrc_dra[:, None, :]
     dK_ddec = dset.src_dir.dsrc_ddec[:, None, :]
     all_partials = np.hstack((-dK_dra @ baseline, -dK_ddec @ baseline))[:, :, 0]
 
-    for idx, src in enumerate(sources):
+    for i, src in enumerate(sources):
         src_idx = dset.filter(source=src)
-        partials[src_idx, idx * 2 : idx * 2 + 2] = all_partials[src_idx]
+        partials[src_idx, i * 2 : i * 2 + 2] = all_partials[src_idx]
 
     column_names = [s + "_" + name for s in sources for name in column_names]
-
-    return partials, column_names, "meter"
+    return partials, column_names, partials_unit

@@ -13,7 +13,7 @@ References:
 -----------
 
 .. [1] Notes from the high frequency EOP working group: 
-       https://ivscc.gsfc.nasa.gov/hfeop_wg/software/
+       https://ivscc.gsfc.nasa.gov/hfeop_wg/memos/HF_EOP_models_v2017Dec03.pdf
 
 .. [2] Petit, G. and Luzum, B. (eds.), IERS Conventions (2010),
        IERS Technical Note No. 36, BKG (2010).
@@ -54,7 +54,7 @@ def hf_eop_xyu(time):
     """
     timediff = _delta_tt_ut1(time)
 
-    if time.size == 1:
+    if not time.isarray:
         return hf_eop.hfeop_xyu.calc_hf_eop_xyu(time.tt.mjd, timediff)[:, 0]
     else:
         # Only loop over unique epochs
@@ -80,7 +80,7 @@ def hf_eop_xyu_derivative(time):
 
     timediff = _delta_tt_ut1(time)
 
-    if time.size == 1:
+    if not time.isarray:
         return hf_eop.hfeop_xyu.calc_hf_eop_xyu(time.tt.mjd, timediff)[:, 1]
     else:
         # Only loop over unique epochs
