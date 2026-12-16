@@ -9,3 +9,4 @@ spec:
   type: "service"
   lifecycle: "production"
   owner: "global_geodesi"
+  system: "where"
